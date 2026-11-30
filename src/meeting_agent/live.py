@@ -412,7 +412,9 @@ class LiveView:
         from .actions import ActionStore
 
         try:
-            return [action.to_dict() for action in ActionStore(self.runtime_dir).visible()][-20:]
+            store = ActionStore(self.runtime_dir)
+            store.sweep()  # expired and forgotten cards leave the list by themselves
+            return [action.to_dict() for action in store.visible()][-20:]
         except OSError:
             return []
 

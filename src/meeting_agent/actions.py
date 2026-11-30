@@ -14,6 +14,13 @@ content shown on the card, edited or not; an action runs at most once.
 A reply that only needs to be pasted (`mode: copy`, where nothing can send for the
 user) is done by the window itself: approving copies the text and opens the thread.
 
+A card about a conversation carries a `key` (for Slack: the channel and thread). A new
+message in the same conversation updates the open card instead of adding one, and a reply
+of the user's own there closes it (`resolve`). A card nobody touched expires after
+EXPIRE_HOURS and one approved without any report back closes after APPROVED_CLOSE_HOURS
+(`sweep`, run whenever the window lists the cards), so nothing piles up waiting for a click.
+A reply card can carry a `draft` the session wrote, which the window copies and opens.
+
 Each action is one JSON file in `<runtime>/actions/`, so the session, the CLI and the
 window never write the same file at the same time.
 """
@@ -29,17 +36,26 @@ from pathlib import Path
 from typing import Any
 
 KINDS = ("reply", "review", "investigate", "merge", "post", "ticket", "run", "other")
-STATUSES = ("proposed", "approved", "running", "done", "failed", "dismissed")
+STATUSES = ("proposed", "approved", "running", "done", "failed", "dismissed", "expired")
 OPEN = ("proposed", "approved", "running")
 MODES = ("run", "copy", "send")
 MAX_TITLE = 160
 MAX_DETAIL = 8000
 STALE_HOURS = 20  # a proposal from yesterday may no longer fit the thread
 KEEP_FINISHED_HOURS = 36
+EXPIRE_HOURS = 12  # a card nobody touched in half a day goes to "Earlier" by itself
+APPROVED_CLOSE_HOURS = 2  # approved and never reported: the session moved on
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _ts(value: str) -> float:
+    try:
+        return float(value)
+    except ValueError:
+        return 0.0
 
 
 def _age_hours(stamp: str) -> float:
@@ -65,6 +81,10 @@ class Action:
     updated: str = field(default_factory=_now)
     result: str = ""
     result_link: str = ""
+    key: str = ""  # the conversation it is about ("slack:<channel>:<thread>"); one open card per key
+    ref_ts: str = ""  # the newest message it covers (Slack ts), so the user's later reply closes it
+    count: int = 1  # messages in that conversation the card covers
+    draft: str = ""  # a reply the session wrote, ready to copy
 
     @property
     def stale(self) -> bool:
@@ -119,7 +139,10 @@ class ActionStore:
         mode: str = "run",
         outward: bool | None = None,
         source: str = "session",
+        key: str = "",
+        ref_ts: str = "",
     ) -> Action:
+        """A new card, or, when an open card has the same key, that card brought up to date."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
         if mode not in MODES:
@@ -129,11 +152,71 @@ class ActionStore:
             raise ValueError("an action needs a title")
         if outward is None:
             outward = kind in ("reply", "merge", "post", "ticket") or mode == "send"
+        key, ref_ts = key.strip(), ref_ts.strip()
+        if key:
+            current = self.open_for(key)
+            if current is not None:
+                if ref_ts and current.ref_ts and _ts(ref_ts) <= _ts(current.ref_ts):
+                    return current  # the same message again (an overlapping round): nothing new
+                current.count += 1
+                current.title = title[:MAX_TITLE]
+                current.detail = detail[:MAX_DETAIL].strip()
+                current.link = link.strip() or current.link
+                current.ref_ts = ref_ts or current.ref_ts
+                if current.kind != kind and kind == "reply":
+                    current.kind = kind  # a reply asked of the user outranks a review note
+                return self.save(current)
         action = Action(
             id=self._next_id(), kind=kind, title=title[:MAX_TITLE], detail=detail[:MAX_DETAIL].strip(),
-            link=link.strip(), mode=mode, outward=outward, source=source,
+            link=link.strip(), mode=mode, outward=outward, source=source, key=key, ref_ts=ref_ts,
         )
         return self.save(action)
+
+    def open_for(self, key: str) -> Action | None:
+        """The open card about this conversation, if there is one."""
+        found = [a for a in self.all() if a.key == key and a.status in OPEN]
+        return found[-1] if found else None
+
+    def resolve(self, key: str, after_ts: str = "", result: str = "Answered in Slack.") -> list[Action]:
+        """The user wrote in that conversation: its open card is done. With `after_ts`, only
+        when the user's message is newer than the newest message the card covers."""
+        closed = []
+        for action in self.all():
+            if action.key != key or action.status not in OPEN:
+                continue
+            if after_ts and action.ref_ts and _ts(after_ts) <= _ts(action.ref_ts):
+                continue
+            action.status = "done"
+            action.result = result
+            closed.append(self.save(action))
+        return closed
+
+    def set_draft(self, action_id: int, text: str) -> Action:
+        """The reply the session wrote for this card; the card offers it to copy."""
+        action = self.get(action_id)
+        if action is None:
+            raise LookupError(f"no action {action_id}")
+        if action.status not in OPEN:
+            raise ValueError(f"action {action_id} is already {action.status}")
+        action.draft = text[:MAX_DETAIL].strip()
+        action.status = "proposed"  # an approved "draft a reply" card is back with the draft on it
+        return self.save(action)
+
+    def sweep(self) -> int:
+        """Expire cards nobody touched and close approved ones nobody reported on."""
+        changed = 0
+        for action in self.all():
+            if action.status == "proposed" and _age_hours(action.updated) >= EXPIRE_HOURS:
+                action.status = "expired"
+                action.result = f"No action in {EXPIRE_HOURS} h."
+            elif action.status in ("approved", "running") and _age_hours(action.updated) >= APPROVED_CLOSE_HOURS:
+                action.status = "done"
+                action.result = action.result or f"Closed: no report back in {APPROVED_CLOSE_HOURS} h."
+            else:
+                continue
+            self.save(action)
+            changed += 1
+        return changed
 
     def get(self, action_id: int) -> Action | None:
         try:
