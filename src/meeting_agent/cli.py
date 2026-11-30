@@ -379,6 +379,8 @@ def propose(
     mode: str = typer.Option("run", "--mode", "-m", help="run: the session does it; copy: copy and open the link; send: the session sends it."),
     outward: bool = typer.Option(None, "--outward/--local", help="Whether it leaves this machine (default: by kind)."),
     source: str = typer.Option("session", "--source", help="Where it came from: slack, meeting, session."),
+    key: str = typer.Option("", "--key", help="The conversation it is about; an open card with this key is updated instead."),
+    ref_ts: str = typer.Option("", "--ref-ts", help="The newest message it covers (Slack ts)."),
 ) -> None:
     """Put an action on Buddy's window for the user to approve with one click."""
     from .actions import ActionStore
@@ -386,11 +388,47 @@ def propose(
     if detail_file is not None:
         detail = sys.stdin.read() if str(detail_file) == "-" else detail_file.read_text(encoding="utf-8")
     try:
-        action = ActionStore(_runtime_dir()).propose(kind, title, detail, link, mode, outward, source)
+        action = ActionStore(_runtime_dir()).propose(kind, title, detail, link, mode, outward, source, key, ref_ts)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=2)
-    console.print(f"Proposed action {action.id}: {action.title}")
+    verb = "Updated" if action.count > 1 else "Proposed"
+    console.print(f"{verb} action {action.id}: {action.title}")
+
+
+@app.command()
+def draft(
+    action_id: int = typer.Argument(..., help="The card's number."),
+    text: str = typer.Option("", "--text", "-t", help="The reply, exactly as it would be pasted."),
+    text_file: Path = typer.Option(None, "--text-file", help="Read the reply from this file (- for stdin)."),
+) -> None:
+    """Put a reply you wrote on a card; the window offers it to copy and opens the thread."""
+    from .actions import ActionStore
+
+    if text_file is not None:
+        text = sys.stdin.read() if str(text_file) == "-" else text_file.read_text(encoding="utf-8")
+    if not text.strip():
+        console.print("[red]The draft is empty.[/red]")
+        raise typer.Exit(code=2)
+    try:
+        action = ActionStore(_runtime_dir()).set_draft(action_id, text)
+    except (LookupError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2)
+    console.print(f"Draft on action {action.id}.")
+
+
+@app.command()
+def resolve(
+    key: str = typer.Argument(..., help="The conversation's key, as on the card."),
+    after_ts: str = typer.Option("", "--after-ts", help="Only if this message (Slack ts) is newer than the card's."),
+    result: str = typer.Option("Answered in Slack.", "--result", "-r", help="What the card shows."),
+) -> None:
+    """Close the open card about a conversation (the user answered it elsewhere)."""
+    from .actions import ActionStore
+
+    closed = ActionStore(_runtime_dir()).resolve(key, after_ts, result)
+    console.print(f"Closed {len(closed)} card(s)." if closed else "No open card for that key.")
 
 
 @app.command("action")
@@ -429,7 +467,9 @@ def actions_command(show_all: bool = typer.Option(False, "--all", help="Also the
         console.print("No open actions.")
     for a in shown:
         stale = " (old)" if a.stale else ""
-        console.print(f"{a.id:>4}  {a.status:<9} {a.kind:<11} {a.title}{stale}")
+        more = f" ({a.count} messages)" if a.count > 1 else ""
+        drafted = " (draft ready)" if a.draft else ""
+        console.print(f"{a.id:>4}  {a.status:<9} {a.kind:<11} {a.title}{more}{drafted}{stale}")
 
 
 board_app = typer.Typer(help="The work board on Buddy's window: what is being done now, next, and what is blocked.")

@@ -136,3 +136,97 @@ def test_the_cli_proposes_reports_and_lists(tmp_path, monkeypatch):
     assert "is done" in runner.invoke(cli.app, ["action", "1", "done", "-r", "Sent."]).output
     assert "No open actions" in runner.invoke(cli.app, ["actions"]).output
     assert '"result": "Sent."' in runner.invoke(cli.app, ["action", "1", "show"]).output
+
+
+def _age(store, action, hours):
+    data = json.loads(store._path(action.id).read_text())
+    data["updated"] = _ago(hours)
+    store._path(action.id).write_text(json.dumps(data))
+
+
+def test_one_open_card_per_conversation(tmp_path):
+    store = ActionStore(tmp_path)
+    key = "slack:D0C7UGXHSJW:D0C7UGXHSJW"
+    first = store.propose("review", "Review request: Brandyn (DM)", "Brandyn: look at #35?", "https://s/1",
+                          source="slack", key=key, ref_ts="1796057524.240549")
+    again = store.propose("review", "Review request: Brandyn (DM)", "Brandyn: look at #35?", "https://s/1",
+                          source="slack", key=key, ref_ts="1796057524.240549")  # an overlapping round
+    newer = store.propose("reply", "Draft a reply to Brandyn (DM)", "Brandyn: ok?", "https://s/2",
+                          source="slack", key=key, ref_ts="1796057563.014379")
+    other = store.propose("reply", "Draft a reply to Shawn", "Shawn: which?", source="slack",
+                          key="slack:C020F7XKPKK:1794592437.655949", ref_ts="1796057600.000001")
+
+    assert again.id == first.id and again.count == 1
+    assert newer.id == first.id and newer.count == 2
+    card = store.get(first.id)
+    assert (card.kind, card.detail, card.link, card.ref_ts) == ("reply", "Brandyn: ok?", "https://s/2", "1796057563.014379")
+    assert other.id != first.id
+    assert [a.id for a in store.all()] == [first.id, other.id]
+
+
+def test_the_users_own_reply_closes_the_card(tmp_path):
+    store = ActionStore(tmp_path)
+    key = "slack:D1:D1"
+    card = store.propose("reply", "Draft a reply to Brandyn (DM)", key=key, ref_ts="200.0")
+
+    assert store.resolve(key, after_ts="150.0") == []  # his message is older than the one on the card
+    assert store.get(card.id).status == "proposed"
+    closed = store.resolve(key, after_ts="201.0")
+    assert [a.id for a in closed] == [card.id]
+    assert store.get(card.id).status == "done" and store.get(card.id).result == "Answered in Slack."
+    fresh = store.propose("reply", "Draft a reply to Brandyn (DM)", key=key, ref_ts="300.0")
+    assert fresh.id != card.id  # a closed card is never reopened: a new message gets a new card
+
+
+def test_cards_expire_and_forgotten_approvals_close(tmp_path):
+    store = ActionStore(tmp_path)
+    untouched = store.propose("review", "Review request: someone")
+    recent = store.propose("reply", "Draft a reply to Nick")
+    approved = store.propose("reply", "Draft a reply to Jae")
+    store.decide(approved.id, True)
+    _age(store, untouched, 13)
+    _age(store, approved, 3)
+
+    assert store.sweep() == 2
+    assert store.get(untouched.id).status == "expired"
+    assert store.get(recent.id).status == "proposed"
+    assert store.get(approved.id).status == "done" and "no report back" in store.get(approved.id).result
+    assert store.sweep() == 0
+    assert untouched.id in [a.id for a in store.visible()]  # still listed, under the finished ones, for a while
+
+
+def test_a_draft_on_the_card_is_copied_and_the_card_stays(tmp_path):
+    runtime = tmp_path / "runtime"
+    copied = []
+    api = WindowApi(runtime, LiveView(runtime), copy=lambda text: copied.append(text) or True,
+                    open_url=lambda url: True)
+    store = ActionStore(runtime)
+    card = store.propose("reply", "Draft a reply to Brandyn (DM)", "Brandyn: ok?", "https://s/2", source="slack")
+    store.decide(card.id, True)  # "draft a reply": the session writes it and puts it on the card
+    store.set_draft(card.id, "Sounds good, thanks!")
+
+    assert store.get(card.id).status == "proposed"
+    assert api.copy_draft(card.id) == {"ok": True}
+    assert api.copy_draft(card.id, "Sounds good, thanks Brandyn!") == {"ok": True}  # edited on the card
+    assert copied == ["Sounds good, thanks!", "Sounds good, thanks Brandyn!"]
+    assert store.get(card.id).draft == "Sounds good, thanks Brandyn!" and store.get(card.id).status == "proposed"
+    assert api.decide_action(card.id, False) == {"ok": True, "status": "dismissed"}
+    with pytest.raises(ValueError):
+        store.set_draft(card.id, "too late")
+
+
+def test_the_cli_drafts_resolves_and_merges(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_runtime_dir", lambda: tmp_path)
+    runner = CliRunner()
+    out = runner.invoke(cli.app, ["propose", "Draft a reply to Brandyn (DM)", "-k", "reply", "--local",
+                                  "--source", "slack", "--key", "slack:D1:D1", "--ref-ts", "10.0"])
+    assert out.exit_code == 0 and "Proposed action 1" in out.output
+    out = runner.invoke(cli.app, ["propose", "Draft a reply to Brandyn (DM)", "-k", "reply", "--local",
+                                  "--source", "slack", "--key", "slack:D1:D1", "--ref-ts", "11.0"])
+    assert "Updated action 1" in out.output
+    assert runner.invoke(cli.app, ["draft", "1", "--text", "Sure!"]).exit_code == 0
+    listed = runner.invoke(cli.app, ["actions"]).output
+    assert "(2 messages)" in listed and "(draft" in listed
+    out = runner.invoke(cli.app, ["resolve", "slack:D1:D1", "--after-ts", "12.0"])
+    assert "Closed 1 card(s)." in out.output
+    assert runner.invoke(cli.app, ["draft", "1", "--text", "late"]).exit_code == 2

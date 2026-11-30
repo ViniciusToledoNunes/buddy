@@ -143,6 +143,25 @@ class WindowApi:
         self._announce(self._runtime_dir, action.id)
         return {"ok": True, "status": action.status}
 
+    def copy_draft(self, action_id: int, text: str | None = None) -> dict[str, Any]:
+        """Copy a card's draft reply (as edited on the card, which then becomes the draft).
+        The card stays open: it closes when the reply shows up in Slack, or by Dismiss."""
+        from .actions import ActionStore
+
+        store = ActionStore(self._runtime_dir)
+        action = store.get(int(action_id))
+        if action is None:
+            return {"ok": False, "error": f"No action {action_id}."}
+        draft = action.draft if text is None else str(text)
+        if text is not None and text.strip() != action.draft:
+            try:
+                store.set_draft(action.id, draft)
+            except (LookupError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+        if not draft.strip():
+            return {"ok": False, "error": "This card has no draft."}
+        return {"ok": bool(self._copy(draft.strip()))}
+
     def open_url(self, url: str) -> dict[str, Any]:
         return {"ok": self._open(str(url or ""))}
 
@@ -416,6 +435,12 @@ header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; backg
 .card .approve { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .card .approve.outward { background: var(--claude); border-color: var(--claude); color: #fff; }
 .card .state { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.card .count { font-size: 11px; color: var(--muted); flex: none; }
+.card .draft-label { margin-top: 6px; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.card .draft { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9.5em; overflow-y: auto;
+  border-left: 2px solid var(--accent); padding-left: 6px; }
+.card textarea.draft { width: 100%; font: inherit; font-size: 12.5px; color: inherit; border: 1px solid var(--accent); resize: vertical; min-height: 6em; }
+.card.expired { opacity: .65; }
 .card.done { border-color: var(--ok); }
 .card.done .state { color: var(--ok); }
 .card.failed { border-color: var(--rec); }
@@ -677,7 +702,7 @@ section.folded h2::before, body.activity-closed #activity-head::before { content
   const cards = new Map(), editing = new Set(), opened = new Set();
   function card(a) {
     const el = document.createElement("div");
-    const finished = ["done", "failed"].includes(a.status);
+    const finished = ["done", "failed", "expired"].includes(a.status);
     el.className = "card " + a.status + (finished ? " finished" : "") + (opened.has(a.id) ? " open" : "");
     const top = document.createElement("div");
     top.className = "top";
@@ -685,9 +710,10 @@ section.folded h2::before, body.activity-closed #activity-head::before { content
     const kind = document.createElement("span"); kind.className = "kind"; kind.textContent = KIND[a.kind] || a.kind;
     const title = document.createElement("span"); title.className = "title"; title.textContent = a.title;
     top.append(num, kind, title);
+    if (a.count > 1) { const c = document.createElement("span"); c.className = "count"; c.textContent = a.count + " messages"; top.append(c); }
     if (a.stale) { const b = document.createElement("span"); b.className = "badge"; b.textContent = "from yesterday"; top.append(b); }
     if (finished) {
-      const mark = document.createElement("span"); mark.className = "mark"; mark.textContent = a.status === "done" ? "✓" : "✗";
+      const mark = document.createElement("span"); mark.className = "mark"; mark.textContent = {done: "✓", failed: "✗", expired: "⌛"}[a.status];
       top.append(mark);
       top.addEventListener("click", () => {
         if (opened.has(a.id)) opened.delete(a.id); else opened.add(a.id);
@@ -705,7 +731,43 @@ section.folded h2::before, body.activity-closed #activity-head::before { content
       link.addEventListener("click", (e) => { e.preventDefault(); call("open_url", a.link); });
       el.append(link);
     }
-    if (a.status === "proposed") {
+    if (a.status === "proposed" && a.draft) {
+      // A reply the session already wrote: copy it (edited or not) and open the thread to paste it.
+      // The card stays until the reply shows up in Slack (the monitor closes it) or Dismiss.
+      const label = document.createElement("div"); label.className = "draft-label"; label.textContent = "Draft reply";
+      let draftEl = document.createElement("div"); draftEl.className = "draft"; draftEl.textContent = a.draft;
+      el.append(label, draftEl);
+      const buttons = document.createElement("div"); buttons.className = "buttons";
+      const copy = document.createElement("button"); copy.className = "approve"; copy.textContent = "Copy";
+      copy.title = "Copy the reply; paste it in Slack yourself";
+      const open = document.createElement("button"); open.textContent = "Open in Slack";
+      if (!a.link) open.style.display = "none";
+      const edit = document.createElement("button"); edit.textContent = "Edit";
+      const dismiss = document.createElement("button"); dismiss.textContent = "Dismiss";
+      copy.addEventListener("click", async () => {
+        const area = el.querySelector("textarea.draft");
+        const r = await call("copy_draft", a.id, area ? area.value : null);
+        if (!r.ok) { showError(r.error || "Could not copy: select the text on the card."); return; }
+        editing.delete(a.id);
+        copy.textContent = "Copied ✓"; setTimeout(() => { copy.textContent = "Copy"; }, 2500);
+      });
+      open.addEventListener("click", () => call("open_url", a.link));
+      edit.addEventListener("click", () => {
+        if (el.querySelector("textarea.draft")) return;
+        editing.add(a.id);
+        const area = document.createElement("textarea"); area.className = "draft"; area.value = a.draft;
+        draftEl.replaceWith(area); draftEl = area; area.focus();
+        edit.textContent = "Editing…"; edit.disabled = true;
+      });
+      dismiss.addEventListener("click", async () => {
+        copy.disabled = open.disabled = edit.disabled = dismiss.disabled = true;
+        const r = await call("decide_action", a.id, false, null);
+        editing.delete(a.id);
+        if (!r.ok) { showError(r.error); copy.disabled = open.disabled = edit.disabled = dismiss.disabled = false; }
+      });
+      buttons.append(copy, open, edit, dismiss);
+      el.append(buttons);
+    } else if (a.status === "proposed") {
       const buttons = document.createElement("div"); buttons.className = "buttons";
       const approve = document.createElement("button");
       approve.className = "approve" + (a.outward && a.mode !== "copy" ? " outward" : "");
@@ -736,7 +798,7 @@ section.folded h2::before, body.activity-closed #activity-head::before { content
       const state = document.createElement("div"); state.className = "state";
       const waiting = status.brain === "watching" ? "Claude is on it…" : "Approved, waiting for Claude to pick it up…";
       state.textContent = {approved: waiting, running: "Claude is on it…", done: "✓ " + (a.result || "Done"),
-        failed: "✗ " + (a.result || "Failed")}[a.status] || a.status;
+        failed: "✗ " + (a.result || "Failed"), expired: "⌛ " + (a.result || "Expired")}[a.status] || a.status;
       if (a.result_link && finished) {
         const link = document.createElement("a"); link.className = "link"; link.href = a.result_link; link.textContent = a.result_link;
         link.addEventListener("click", (e) => { e.preventDefault(); call("open_url", a.result_link); });
@@ -748,8 +810,9 @@ section.folded h2::before, body.activity-closed #activity-head::before { content
   }
   function showActions(actions) {
     const shown = (actions || []).filter((a) => a.status !== "dismissed");
-    const open = shown.filter((a) => !["done", "failed"].includes(a.status));
-    const finished = shown.filter((a) => ["done", "failed"].includes(a.status)).slice(-3);
+    const ended = ["done", "failed", "expired"];
+    const open = shown.filter((a) => !ended.includes(a.status));
+    const finished = shown.filter((a) => ended.includes(a.status)).slice(-3);
     const list = $("action-list");
     const wanted = [...finished, ...open];
     const keep = new Set(wanted.map((a) => a.id));
@@ -766,7 +829,7 @@ section.folded h2::before, body.activity-closed #activity-head::before { content
     const every = actions || [];
     const count = (st) => every.filter((a) => st.includes(a.status)).length;
     const parts = [[count(["proposed", "approved", "running"]), "open"], [count(["done"]), "completed"],
-      [count(["failed"]), "failed"], [count(["dismissed"]), "dismissed"]].filter(([n]) => n).map(([n, w]) => `${n} ${w}`);
+      [count(["failed"]), "failed"], [count(["expired"]), "expired"], [count(["dismissed"]), "dismissed"]].filter(([n]) => n).map(([n, w]) => `${n} ${w}`);
     $("actions-title").textContent = parts.length ? `Actions (${parts.join(", ")})` : "Actions";
     $("actions").style.display = every.length ? "block" : "none";
   }
