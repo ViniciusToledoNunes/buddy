@@ -18,7 +18,9 @@ from .echo import EchoGuard
 if TYPE_CHECKING:
     from .autobrain import BrainRunner
 from .events import EventBus, SpeechEvent, StatusEvent, TranscriptEvent, utc_now
+from . import output_mute
 from .mic_gate import MicGate
+from .output_mute import MuteKeeper
 from .screens import ScreenShots, capture_screen
 from .speakers import VOICE_MODEL_FILE, SpeakerTracker, VoiceBook, VoiceModel, parse_participants
 
@@ -472,6 +474,11 @@ class ListenDaemon:
         self.mic_gate_factory: Callable[[], MicGate] = lambda: MicGate(
             self.mic_mode_file, self.settings.listen.mic_when_unknown, clock=self.clock
         )
+        # Keeps the meeting audible while the Mac is muted (listen.capture_when_muted).
+        self.mute_keeper: MuteKeeper | None = None
+        self.mute_keeper_factory: Callable[[], MuteKeeper] = lambda: MuteKeeper(
+            notify=lambda text: self.events.append("NOTICE", meeting=self.meeting_id, text=text)
+        )
         # The window's 🎤: what has been said since it was pressed, and whether the
         # microphone was opened for it (closed again when it is done).
         self.dictation: dict[str, Any] | None = None
@@ -590,6 +597,9 @@ class ListenDaemon:
                 self.events.append("NOTICE", text=f"Your microphone is kept whatever the meeting app says: {gate.error}.")
             self.call_reader = gate
             self.mic_gate = gate if follow else None
+        if self.settings.listen.capture_when_muted and output_mute.supported():
+            self.mute_keeper = self.mute_keeper_factory()
+            await asyncio.to_thread(self.mute_keeper.start)
         self.remote = self._stream("REMOTE")
         self.remote.start()
         now = self.clock()
@@ -645,6 +655,11 @@ class ListenDaemon:
             await self.remote.stop()
             self.remote = None
         storage, self.storage = self.storage, None
+        if self.mute_keeper is not None:
+            keeper, self.mute_keeper = self.mute_keeper, None
+            await asyncio.to_thread(keeper.stop)
+            if keeper.swaps:
+                storage.metadata["output_mute"] = keeper.describe()
         storage.metadata["stopped_by"] = reason
         if self.mic_gate is not None:
             storage.metadata["mic"] = self.mic_gate.describe()

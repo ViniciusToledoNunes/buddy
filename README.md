@@ -156,6 +156,12 @@ still work while muted. Grant Accessibility to the app that starts Buddy (Termin
 Settings → Privacy & Security → Accessibility. `buddy mic on|off|auto` overrides the app; with no app found,
 `listen.mic_when_unknown` keeps or drops the lines.
 
+**A muted Mac still hears the call.** Muting your Mac's sound makes Teams stop playing the call, so Buddy has nothing
+to transcribe. With `listen.capture_when_muted: true` (macOS), while a meeting is recorded Buddy turns a muted output
+into an unmuted one at volume 0 (as silent for you, but the app keeps playing), checks again every 2 seconds in case
+you mute it again, and puts the mute and the volume back when the meeting ends, unless you turned the volume up
+yourself in the meantime.
+
 **Who is talking.** System audio is one stream, so every line from the other side is `REMOTE`. With
 `listen.speaker_names`, Buddy puts a name on it:
 

@@ -153,6 +153,7 @@ listen:
   screen_max_per_meeting: 240
   mic_follows_mute: false      # macOS: keep your meeting lines only while Teams/Meet/Zoom can hear you (Accessibility)
   mic_when_unknown: keep       # no meeting app read: keep or drop your lines
+  capture_when_muted: false    # macOS: a muted Mac stops the call's sound; use volume 0 during meetings instead
   speaker_names: "off"         # "screen", "voice" or "both": who on the other side said each line (see README)
   speaker_screen_seconds: 2    # at most one look at the screen this often while the other side talks
   voice_threshold: 0.6         # cosine similarity for "the same voice"

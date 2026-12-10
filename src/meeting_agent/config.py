@@ -179,6 +179,10 @@ class ListenConfig(BaseModel):
     # `buddy mic on|off|auto` overrides it. With no app read: keep or drop the lines.
     mic_follows_mute: bool = False
     mic_when_unknown: Literal["keep", "drop"] = "keep"
+    # macOS: muting the Mac makes the meeting app stop playing the call, so nothing is heard.
+    # While a meeting is recorded, swap a muted output for volume 0 (same silence for you, the
+    # app keeps playing), and put the mute and volume back when it ends.
+    capture_when_muted: bool = False
     # A question from the other side sends the current batch at once instead of waiting
     # for the interval. A line counts when it has a "?" and more than three words ("Right?"
     # is a tag, not a question), or names the user.
